@@ -84,6 +84,42 @@ namespace {
 		return normalized;
 	}
 
+	// A key segment like "F*" or "*_fs" (but not a bare "*") globs within one path segment.
+	bool isPartialWildcard(const std::string& segment) {
+		return segment != "*" && segment.find('*') != std::string::npos;
+	}
+
+	// '*' matches any run of characters inside a single segment; everything else is literal.
+	bool segmentGlobMatches(const std::string& pattern, const std::string& text) {
+		size_t p = 0, t = 0, star = std::string::npos, mark = 0;
+		while (t < text.size()) {
+			if (p < pattern.size() && pattern[p] == '*') {
+				star = p++;
+				mark = t;
+			} else if (p < pattern.size() && pattern[p] == text[t]) {
+				p++;
+				t++;
+			} else if (star != std::string::npos) {
+				p = star + 1;
+				t = ++mark;
+			} else {
+				return false;
+			}
+		}
+		while (p < pattern.size() && pattern[p] == '*') p++;
+		return p == pattern.size();
+	}
+
+	// A surface group is a /surfaces/ node with its own opacity but no output (mapping) section.
+	bool isSurfaceGroupNode(const ofJson& node) {
+		auto fullPathIt = node.find("FULL_PATH");
+		if (fullPathIt == node.end() || !fullPathIt->is_string()) return false;
+		if (fullPathIt->get<std::string>().rfind("/surfaces/", 0) != 0) return false;
+		auto contentsIt = node.find("CONTENTS");
+		if (contentsIt == node.end() || !contentsIt->is_object()) return false;
+		return contentsIt->contains("opacity") && !contentsIt->contains("output");
+	}
+
 	bool isBindableNumericType(const ofJson& node) {
 		auto itType = node.find("TYPE");
 		if (itType == node.end() || !itType->is_string()) return false;
@@ -360,16 +396,28 @@ void ofxMadOscQuery::iterateFind(ofJson & jsonReturn, const ofJson & json, const
 	}
 }
 
-void ofxMadOscQuery::iterateFind(const ofJson & json, const string & key, MadParameterPage * customPage, const ofJson & jsonSkipKeys) {
+void ofxMadOscQuery::iterateFind(const ofJson & json, const string & keyIn, MadParameterPage * customPage, const ofJson & jsonSkipKeys) {
+	// Older MadMapper versions exposed media under /medias/; saved pages still use it.
+	std::string key = keyIn;
+	if (key.rfind("/medias/", 0) == 0) {
+		key = "/media/" + key.substr(std::string("/medias/").size());
+	}
+	const vector<string> keySeg = ofSplitString(key, "/");
+	// Segments before the first '*' are literal: a subtree whose path leaves that
+	// prefix can never match, so the walk skips it (a full walk per call made page
+	// rebuilds take tens of seconds on large projects).
+	size_t literalPrefix = 0;
+	while (literalPrefix < keySeg.size() && keySeg[literalPrefix].find('*') == std::string::npos) literalPrefix++;
+
 	auto pathMatches = [&](const std::string& path) {
 		vector<string> pathSeg = ofSplitString(path, "/");
-		vector<string> keySeg = ofSplitString(key, "/");
 
 		bool isKeyCompatible = true;
 		int j = 0;
 		int i = 0;
 		while (j < (int)keySeg.size() && i < (int)pathSeg.size()) {
-			if (keySeg[j] == pathSeg[i]) {
+			if (keySeg[j] == pathSeg[i]
+			    || (isPartialWildcard(keySeg[j]) && segmentGlobMatches(keySeg[j], pathSeg[i]))) {
 				j++;
 				i++;
 			} else if (keySeg[j] == "*") {
@@ -382,7 +430,13 @@ void ofxMadOscQuery::iterateFind(const ofJson & json, const string & key, MadPar
 					}
 				}
 
-				if ((int)keySeg.size() - 1 != j) {
+				if ((int)keySeg.size() - 1 != j && isPartialWildcard(keySeg[j + 1])) {
+					// "*" followed by a glob segment: skip ahead to the first segment it matches.
+					while (i < (int)pathSeg.size() && !segmentGlobMatches(keySeg[j + 1], pathSeg[i])) {
+						i++;
+					}
+					if (i == j || i == (int)pathSeg.size()) isKeyCompatible = false;
+				} else if ((int)keySeg.size() - 1 != j) {
 					std::size_t foundPos = path.find("/" + keySeg[j + 1]);
 					if (foundPos != std::string::npos) {
 						int endPos = (int)foundPos + (int)keySeg[j + 1].size() + 1;
@@ -409,8 +463,9 @@ void ofxMadOscQuery::iterateFind(const ofJson & json, const string & key, MadPar
 		return isKeyCompatible;
 	};
 
-	std::function<void(const ofJson&, const std::string&)> walk;
-	walk = [&](const ofJson& node, const std::string& fallbackPath) {
+	// depth = index of this node's segment in its split path ("" root = 0).
+	std::function<void(const ofJson&, const std::string&, size_t)> walk;
+	walk = [&](const ofJson& node, const std::string& fallbackPath, size_t depth) {
 		std::string effectivePath = fallbackPath;
 		auto itFull = node.find("FULL_PATH");
 		if (itFull != node.end() && itFull->is_string()) {
@@ -424,12 +479,13 @@ void ofxMadOscQuery::iterateFind(const ofJson & json, const string & key, MadPar
 		auto contentsIt = node.find("CONTENTS");
 		if (contentsIt == node.end() || !contentsIt->is_object()) return;
 		for (auto it = contentsIt->begin(); it != contentsIt->end(); ++it) {
+			if (depth + 1 < literalPrefix && it.key() != keySeg[depth + 1]) continue;
 			const std::string childPath = effectivePath.empty() ? ("/" + it.key()) : (effectivePath + "/" + it.key());
-			walk(it.value(), childPath);
+			walk(it.value(), childPath, depth + 1);
 		}
 	};
 
-	walk(json, "");
+	walk(json, "", 0);
 }
 
 map<string, ofJson> ofxMadOscQuery::getContentMap(const ofJson & json, const string & key, const vector<string> & skipKeys) {
@@ -553,6 +609,7 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 
 	ofJson jsonSubpages = ofLoadJson("subpages.json");
 	const ofJson* mediaSkipKeys = nullptr;
+	const ofJson* mediaNestedSkipKeys = nullptr;
 	static bool warnedMissingMediaSkipKeysInCustomPages = false;
 	if (jsonSubpages.contains("media") && jsonSubpages["media"].contains("skipKeys") && jsonSubpages["media"]["skipKeys"].is_array()) {
 		mediaSkipKeys = &jsonSubpages["media"]["skipKeys"];
@@ -560,6 +617,44 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 		ofLogWarning("ofxMadOscQuery") << "subpages.json: missing or invalid media.skipKeys array; media filtering will not skip configured keys";
 		warnedMissingMediaSkipKeysInCustomPages = true;
 	}
+	if (jsonSubpages.contains("media") && jsonSubpages["media"].contains("nestedSkipKeys") && jsonSubpages["media"]["nestedSkipKeys"].is_array()) {
+		mediaNestedSkipKeys = &jsonSubpages["media"]["nestedSkipKeys"];
+	}
+
+	// Surface groups: make sure every member's opacity exists in parameterMap so the
+	// loop below gives each member its normal subpages, and remember the membership
+	// so the group's own opacity gets a page listing its members instead.
+	std::map<std::string, std::vector<std::string>> groupMembers; // group opacity path -> member opacity paths
+	{
+		std::vector<std::string> pendingGroups;
+		for (auto & param : parameterMap) {
+			if (!param.second.isOpacityParameter) continue;
+			const std::string& path = param.second.getOscAddress();
+			const std::string parentPath = path.substr(0, path.find_last_of('/'));
+			const ofJson* node = resolveNodeByFullPath(madMapperJson, parentPath);
+			if (node && isSurfaceGroupNode(*node)) pendingGroups.push_back(parentPath);
+		}
+		while (!pendingGroups.empty()) {
+			const std::string groupPath = pendingGroups.back();
+			pendingGroups.pop_back();
+			if (groupMembers.count(groupPath + "/opacity")) continue;
+			auto& members = groupMembers[groupPath + "/opacity"];
+			const ofJson* groupNode = resolveNodeByFullPath(madMapperJson, groupPath);
+			if (!groupNode) continue;
+			for (auto it = (*groupNode)["CONTENTS"].begin(); it != (*groupNode)["CONTENTS"].end(); ++it) {
+				const ofJson& child = it.value();
+				auto childContents = child.find("CONTENTS");
+				if (childContents == child.end() || !childContents->is_object()) continue;
+				auto opacityIt = childContents->find("opacity");
+				if (opacityIt == childContents->end()) continue;
+				const std::string memberPath = groupPath + "/" + it.key() + "/opacity";
+				if (!parameterMap.count(memberPath) && !createParameter(*opacityIt)) continue;
+				members.push_back(memberPath);
+				if (isSurfaceGroupNode(child)) pendingGroups.push_back(groupPath + "/" + it.key());
+			}
+		}
+	}
+
 	bool hasRawExampleJson = false;
 	ofJson rawExampleJson;
 	if (ofFile::doesFileExist("rawExample.json")) {
@@ -574,20 +669,39 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 			auto slash = parentPath.find_last_of('/');
 			if (slash != std::string::npos) parentPath = parentPath.substr(0, slash);
 
+			auto groupIt = groupMembers.find(param.first);
+			if (groupIt != groupMembers.end()) {
+				// Group: its opacity stays a normal fader; select/media open the member list.
+				MadParameterPage groupPage = MadParameterPage(name, midiDevice, 13, true, true);
+				for (const auto& memberPath : groupIt->second) {
+					groupPage.addParameter(&parameterMap[memberPath]);
+				}
+				param.second.setIsGroup(true);
+				param.second.setConnectedMediaName(name);
+				subPages.push_back(groupPage);
+				continue;
+			}
+
 			MadParameterPage customSubpage = MadParameterPage(name, midiDevice, 13, true);
 			const std::string section = param.second.isFixtureParameter ? "luminosity" : "opacity";
 			if (jsonSubpages.contains(section)) {
 				for (auto & element : jsonSubpages[section]["elements"]) {
 					if (!element.is_string()) continue;
-					string newKey = "*/" + name + element.get<std::string>();
+					// Anchor on the surface's own path: exact (no bleed between same-named
+					// surfaces in different groups) and lets iterateFind prune the walk.
+					string newKey = parentPath + element.get<std::string>();
 					iterateFind(madMapperJson, newKey, &customSubpage, jsonSubpages[section]["skipKeys"]);
 				}
 			}
 			subPages.push_back(customSubpage);
 
-			string newKey = "*/" + name + "/visual/name";
 			string mediaName;
-			getConnectedMediaName(&mediaName, madMapperJson, newKey, jsonSubpages["media"]["skipKeys"]);
+			if (const ofJson* visualName = resolveNodeByFullPath(madMapperJson, parentPath + "/visual/name")) {
+				auto valueIt = visualName->find("VALUE");
+				if (valueIt != visualName->end() && valueIt->is_array() && !valueIt->empty() && (*valueIt)[0].is_string()) {
+					mediaName = (*valueIt)[0].get<std::string>();
+				}
+			}
 
 			if (mediaName.empty()) {
 				if (const ofJson* sourceNode = resolveNodeByFullPath(madMapperJson, parentPath)) {
@@ -679,7 +793,7 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 						ofLogNotice("ofxMadOscQuery") << "Media node selected for '" << mediaName
 							<< "': " << chosenPathIt->get<std::string>();
 					}
-					setupPageFromJson(subPages, customMediaSubpage, midiDevice, *mediaNode, "media", mediaSkipKeys);
+					setupPageFromJson(subPages, customMediaSubpage, midiDevice, *mediaNode, "media", mediaSkipKeys, mediaNestedSkipKeys);
 				} else {
 					mediaPageBuiltFromParameters = populateMediaSubpageFromParameterMap(customMediaSubpage, parameterMap, mediaName);
 				}
@@ -822,10 +936,16 @@ void ofxMadOscQuery::createSubPages(std::list<MadParameterPage> & pages, ofxMidi
 	}
 }
 
-void ofxMadOscQuery::setupPageFromJson(std::list<MadParameterPage> & pages, MadParameterPage & page, ofxMidiDevice * midiDevice, const ofJson & element, const string & keyType, const ofJson * skipKeys) {
+void ofxMadOscQuery::setupPageFromJson(std::list<MadParameterPage> & pages, MadParameterPage & page, ofxMidiDevice * midiDevice, const ofJson & element, const string & keyType, const ofJson * skipKeys, const ofJson * nestedSkipKeys) {
 	auto itCont = element.find("CONTENTS");
 	if (itCont == element.end() || !itCont->is_object()) return;
 	const auto skipSet = normalizedSkipSet(skipKeys);
+	// Below the root, nestedSkipKeys apply too (e.g. color-picker channels, Resolution
+	// width/height) — at the root those names are real inputs such as ISF "hue".
+	ofJson childSkipKeys = skipKeys ? *skipKeys : ofJson::array();
+	if (nestedSkipKeys && nestedSkipKeys->is_array()) {
+		for (const auto & key : *nestedSkipKeys) childSkipKeys.push_back(key);
+	}
 
 	for (auto it = itCont->begin(); it != itCont->end(); ++it) {
 		const auto & contents = it.value();
@@ -854,7 +974,7 @@ void ofxMadOscQuery::setupPageFromJson(std::list<MadParameterPage> & pages, MadP
 				continue;
 			}
 			if (contents.find("CONTENTS") != contents.end() && contents["CONTENTS"].is_object()) {
-				setupPageFromJson(pages, page, midiDevice, contents, keyType, skipKeys);
+				setupPageFromJson(pages, page, midiDevice, contents, keyType, &childSkipKeys);
 			}
 			continue;
 		}
