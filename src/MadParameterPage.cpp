@@ -91,16 +91,18 @@ void MadParameterPage::addParameter(MadParameter *parameter)
 {
 	if (!parameter) return;
 	std::string paramName = parameter->getParameterName();
-	if (this->name != "opacity")
+	// Surface subpages lead with opacity and colour. Regular and group pages keep
+	// insertion order — the page's filters in order, natural order within each —
+	// so naming surfaces "1_…", "2_…" in MadMapper controls the fader order.
+	const bool leadsSubpage = bSubpage && !bIsGroup
+		&& (paramName == "opacity" || paramName == "red" || paramName == "green" || paramName == "blue");
+	if (leadsSubpage)
 	{
-		if (paramName == "opacity" || paramName == "red" || paramName == "green" || paramName == "blue")
-		{
-			parameters.push_front(parameter);
-		}
-		else
-		{
-			parameters.push_back(parameter);
-		}
+		parameters.push_front(parameter);
+	}
+	else
+	{
+		parameters.push_back(parameter);
 	}
 	int upper = parameters.size();
 	if (upper > numParamVis)

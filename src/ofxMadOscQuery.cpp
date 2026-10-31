@@ -84,6 +84,54 @@ namespace {
 		return normalized;
 	}
 
+	// Natural, case-insensitive order: "2_x" < "10_x", "Slt_spl" < "Slt_super".
+	bool naturalLess(const std::string& a, const std::string& b) {
+		size_t i = 0, j = 0;
+		while (i < a.size() && j < b.size()) {
+			const bool da = std::isdigit(static_cast<unsigned char>(a[i]));
+			const bool db = std::isdigit(static_cast<unsigned char>(b[j]));
+			if (da && db) {
+				size_t ie = i, je = j;
+				while (ie < a.size() && std::isdigit(static_cast<unsigned char>(a[ie]))) ie++;
+				while (je < b.size() && std::isdigit(static_cast<unsigned char>(b[je]))) je++;
+				// Compare digit runs by value: strip leading zeros, then length, then digits.
+				size_t is = i, js = j;
+				while (is + 1 < ie && a[is] == '0') is++;
+				while (js + 1 < je && b[js] == '0') js++;
+				if (ie - is != je - js) return ie - is < je - js;
+				const int c = a.compare(is, ie - is, b, js, je - js);
+				if (c != 0) return c < 0;
+				i = ie;
+				j = je;
+			} else {
+				const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+				const int cb = std::tolower(static_cast<unsigned char>(b[j]));
+				if (ca != cb) return ca < cb;
+				i++;
+				j++;
+			}
+		}
+		if ((a.size() - i) != (b.size() - j)) return (a.size() - i) < (b.size() - j);
+		return a < b; // only case differs: keep a stable, deterministic order
+	}
+
+	// Children of an OSCQuery node in display order: parameters before
+	// containers (a group's own opacity before its members'), each natural-sorted.
+	std::vector<std::pair<std::string, const ofJson*>> orderedChildren(const ofJson& contents) {
+		std::vector<std::pair<std::string, const ofJson*>> children;
+		for (auto it = contents.begin(); it != contents.end(); ++it) children.emplace_back(it.key(), &it.value());
+		auto isContainer = [](const ofJson* n) {
+			auto c = n->find("CONTENTS");
+			return c != n->end() && c->is_object();
+		};
+		std::stable_sort(children.begin(), children.end(), [&](const auto& x, const auto& y) {
+			const bool cx = isContainer(x.second), cy = isContainer(y.second);
+			if (cx != cy) return !cx;
+			return naturalLess(x.first, y.first);
+		});
+		return children;
+	}
+
 	// A key segment like "F*" or "*_fs" (but not a bare "*") globs within one path segment.
 	bool isPartialWildcard(const std::string& segment) {
 		return segment != "*" && segment.find('*') != std::string::npos;
@@ -478,10 +526,10 @@ void ofxMadOscQuery::iterateFind(const ofJson & json, const string & keyIn, MadP
 
 		auto contentsIt = node.find("CONTENTS");
 		if (contentsIt == node.end() || !contentsIt->is_object()) return;
-		for (auto it = contentsIt->begin(); it != contentsIt->end(); ++it) {
-			if (depth + 1 < literalPrefix && it.key() != keySeg[depth + 1]) continue;
-			const std::string childPath = effectivePath.empty() ? ("/" + it.key()) : (effectivePath + "/" + it.key());
-			walk(it.value(), childPath, depth + 1);
+		for (const auto& [childKey, child] : orderedChildren(*contentsIt)) {
+			if (depth + 1 < literalPrefix && childKey != keySeg[depth + 1]) continue;
+			const std::string childPath = effectivePath.empty() ? ("/" + childKey) : (effectivePath + "/" + childKey);
+			walk(*child, childPath, depth + 1);
 		}
 	};
 
@@ -641,16 +689,16 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 			auto& members = groupMembers[groupPath + "/opacity"];
 			const ofJson* groupNode = resolveNodeByFullPath(madMapperJson, groupPath);
 			if (!groupNode) continue;
-			for (auto it = (*groupNode)["CONTENTS"].begin(); it != (*groupNode)["CONTENTS"].end(); ++it) {
-				const ofJson& child = it.value();
+			for (const auto& [childKey, childNode] : orderedChildren((*groupNode)["CONTENTS"])) {
+				const ofJson& child = *childNode;
 				auto childContents = child.find("CONTENTS");
 				if (childContents == child.end() || !childContents->is_object()) continue;
 				auto opacityIt = childContents->find("opacity");
 				if (opacityIt == childContents->end()) continue;
-				const std::string memberPath = groupPath + "/" + it.key() + "/opacity";
+				const std::string memberPath = groupPath + "/" + childKey + "/opacity";
 				if (!parameterMap.count(memberPath) && !createParameter(*opacityIt)) continue;
 				members.push_back(memberPath);
-				if (isSurfaceGroupNode(child)) pendingGroups.push_back(groupPath + "/" + it.key());
+				if (isSurfaceGroupNode(child)) pendingGroups.push_back(groupPath + "/" + childKey);
 			}
 		}
 	}
