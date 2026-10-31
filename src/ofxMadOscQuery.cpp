@@ -132,6 +132,30 @@ namespace {
 		return children;
 	}
 
+	// Final page order: pinned parameters at their slot (1 = first, -1 = last,
+	// -2 = second to last), everything else fills the free positions in filter
+	// order. No gaps: a slot beyond the page length lands at the end. A taken
+	// slot moves the later pin one step inward.
+	std::vector<MadParameter *> arrangeSlots(const std::vector<MadParameter *> & generic,
+	                                         const std::vector<std::pair<int, MadParameter *>> & pinned) {
+		const int n = static_cast<int>(generic.size() + pinned.size());
+		std::vector<MadParameter *> out(n, nullptr);
+		auto place = [&](int idx, int step, MadParameter * parameter) {
+			for (int i = idx; i >= 0 && i < n; i += step)
+				if (!out[i]) { out[i] = parameter; return; }
+			for (int i = idx; i >= 0 && i < n; i -= step)
+				if (!out[i]) { out[i] = parameter; return; }
+		};
+		for (const auto & [slot, parameter] : pinned) {
+			if (slot > 0) place(std::min(slot, n) - 1, +1, parameter);
+			else place(std::max(n + slot, 0), -1, parameter);
+		}
+		size_t g = 0;
+		for (auto & cell : out)
+			if (!cell && g < generic.size()) cell = generic[g++];
+		return out;
+	}
+
 	// A key segment like "F*" or "*_fs" (but not a bare "*") globs within one path segment.
 	bool isPartialWildcard(const std::string& segment) {
 		return segment != "*" && segment.find('*') != std::string::npos;
@@ -444,7 +468,14 @@ void ofxMadOscQuery::iterateFind(ofJson & jsonReturn, const ofJson & json, const
 	}
 }
 
-void ofxMadOscQuery::iterateFind(const ofJson & json, const string & keyIn, MadParameterPage * customPage, const ofJson & jsonSkipKeys) {
+void ofxMadOscQuery::iterateFind(const ofJson & json, const string & key, MadParameterPage * customPage, const ofJson & jsonSkipKeys) {
+	std::vector<MadParameter *> found;
+	iterateFind(json, key, found, jsonSkipKeys);
+	for (auto * parameter : found) customPage->addParameter(parameter);
+}
+
+// Collects every bindable parameter matching `keyIn`, in display order.
+void ofxMadOscQuery::iterateFind(const ofJson & json, const string & keyIn, std::vector<MadParameter *> & found, const ofJson & jsonSkipKeys) {
 	// Older MadMapper versions exposed media under /medias/; saved pages still use it.
 	std::string key = keyIn;
 	if (key.rfind("/medias/", 0) == 0) {
@@ -521,7 +552,7 @@ void ofxMadOscQuery::iterateFind(const ofJson & json, const string & keyIn, MadP
 		}
 
 		if (isBindableNumericType(node) && !effectivePath.empty() && pathMatches(effectivePath)) {
-			(*customPage).addParameter(createParameter(node));
+			if (MadParameter * parameter = createParameter(node)) found.push_back(parameter);
 		}
 
 		auto contentsIt = node.find("CONTENTS");
@@ -645,13 +676,31 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 		if (!page.contains("name") || !page["name"].is_string()) continue;
 		std::string name = page["name"].get<std::string>();
 		MadParameterPage customPage = MadParameterPage(name, midiDevice);
+		// Filters in order; a parameter matched by several filters stays with the first.
+		std::vector<MadParameter *> generic;
+		std::vector<std::pair<int, MadParameter *>> pinned;
+		std::unordered_set<std::string> onPage;
+		const ofJson skipKeys = page.value("skipKeys", ofJson::array());
 		for (auto & element : page["elements"]) {
 			std::string elementPath;
+			int slot = 0;
 			if (element.is_string()) elementPath = element.get<std::string>();
-			else if (element.is_object() && element.contains("path") && element["path"].is_string()) elementPath = element["path"].get<std::string>();
+			else if (element.is_object() && element.contains("path") && element["path"].is_string()) {
+				elementPath = element["path"].get<std::string>();
+				if (element.contains("slot") && element["slot"].is_number_integer()) slot = element["slot"].get<int>();
+			}
 			else continue;
-			iterateFind(madMapperJson, elementPath, &customPage, page.value("skipKeys", ofJson::array()));
+			std::vector<MadParameter *> found;
+			iterateFind(madMapperJson, elementPath, found, skipKeys);
+			// A slot only applies to a filter that resolves to exactly one parameter.
+			const bool pin = slot != 0 && found.size() == 1;
+			for (auto * parameter : found) {
+				if (!onPage.insert(parameter->getOscAddress()).second) continue;
+				if (pin) pinned.emplace_back(slot, parameter);
+				else generic.push_back(parameter);
+			}
 		}
+		for (auto * parameter : arrangeSlots(generic, pinned)) customPage.addParameter(parameter);
 		pages.push_back(customPage);
 	}
 

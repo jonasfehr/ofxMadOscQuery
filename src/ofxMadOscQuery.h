@@ -54,6 +54,7 @@ public:
 	map<string, ofJson> getContentMap(const ofJson & json, const string & key, const vector<string> & skipKeys);
 	//    void iterateContents(ofJson json);
 	void iterateFind(const ofJson & json, const string & key, MadParameterPage * customPage, const ofJson & jsonSkipKeys);
+	void iterateFind(const ofJson & json, const string & key, std::vector<MadParameter *> & found, const ofJson & jsonSkipKeys);
 	void iterateFind(ofJson & jsonReturn, const ofJson & json, const string & key, const ofJson & jsonSkipKeys);
 
 	void createSubPages(std::list<MadParameterPage> & page, ofxMidiDevice * midiDevice, const ofJson & json);
