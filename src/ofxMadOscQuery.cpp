@@ -676,28 +676,42 @@ void ofxMadOscQuery::createCustomPages(ofxMidiDevice * midiDevice, const ofJson 
 		if (!page.contains("name") || !page["name"].is_string()) continue;
 		std::string name = page["name"].get<std::string>();
 		MadParameterPage customPage = MadParameterPage(name, midiDevice);
-		// Filters in order; a parameter matched by several filters stays with the first.
-		std::vector<MadParameter *> generic;
-		std::vector<std::pair<int, MadParameter *>> pinned;
-		std::unordered_set<std::string> onPage;
+		// Resolve every filter first. A slot only applies to a filter that
+		// resolves to exactly one parameter.
+		struct ResolvedFilter {
+			int slot = 0;
+			std::vector<MadParameter *> found;
+			bool pin() const { return slot != 0 && found.size() == 1; }
+		};
+		std::vector<ResolvedFilter> filters;
 		const ofJson skipKeys = page.value("skipKeys", ofJson::array());
 		for (auto & element : page["elements"]) {
+			ResolvedFilter filter;
 			std::string elementPath;
-			int slot = 0;
 			if (element.is_string()) elementPath = element.get<std::string>();
 			else if (element.is_object() && element.contains("path") && element["path"].is_string()) {
 				elementPath = element["path"].get<std::string>();
-				if (element.contains("slot") && element["slot"].is_number_integer()) slot = element["slot"].get<int>();
+				if (element.contains("slot") && element["slot"].is_number_integer()) filter.slot = element["slot"].get<int>();
 			}
 			else continue;
-			std::vector<MadParameter *> found;
-			iterateFind(madMapperJson, elementPath, found, skipKeys);
-			// A slot only applies to a filter that resolves to exactly one parameter.
-			const bool pin = slot != 0 && found.size() == 1;
-			for (auto * parameter : found) {
-				if (!onPage.insert(parameter->getOscAddress()).second) continue;
-				if (pin) pinned.emplace_back(slot, parameter);
-				else generic.push_back(parameter);
+			iterateFind(madMapperJson, elementPath, filter.found, skipKeys);
+			filters.push_back(std::move(filter));
+		}
+
+		// A pinned single parameter claims it wherever its filter is in the list;
+		// wildcards skip claimed parameters. Otherwise the first filter wins.
+		std::vector<MadParameter *> generic;
+		std::vector<std::pair<int, MadParameter *>> pinned;
+		std::unordered_set<std::string> onPage;
+		for (const auto & filter : filters) {
+			if (!filter.pin()) continue;
+			MadParameter * parameter = filter.found.front();
+			if (onPage.insert(parameter->getOscAddress()).second) pinned.emplace_back(filter.slot, parameter);
+		}
+		for (const auto & filter : filters) {
+			if (filter.pin()) continue;
+			for (auto * parameter : filter.found) {
+				if (onPage.insert(parameter->getOscAddress()).second) generic.push_back(parameter);
 			}
 		}
 		for (auto * parameter : arrangeSlots(generic, pinned)) customPage.addParameter(parameter);
